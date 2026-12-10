@@ -19,6 +19,7 @@
     "availability:poll": "cd app && node scripts/poll-availability.ts --force",
     "availability:report": "cd app && node scripts/availability-report.ts",
     "activity:export": "node scripts/activity-export.js",
+    "activity:live": "node scripts/activity-live.js",
     "activity:report": "node scripts/activity-report.ts"
   },
   "dependencies": {

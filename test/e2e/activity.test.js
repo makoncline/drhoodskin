@@ -57,7 +57,7 @@ test('activity-persistence-visitor-identity-and-export', async (t) => {
   const people = initial.filter((row) => row.a === 'human')
   assert.equal(new Set(people.map((row) => row.v)).size, 1)
   assert.match(people[0].v, /^[a-f0-9]{12}$/)
-  assert.equal(people[0].r, 'www.google.com')
+  assert.equal(people[0].r, 'google.com')
   assert.equal(/198\.51\.100|private|Chrome/.test(JSON.stringify(initial)), false)
   const saltName = `visitor-salt-${activityDay(new Date())}`
   assert.deepEqual(
@@ -194,4 +194,101 @@ test('activity-storage-failure-keeps-patient-and-agent-requests-working', async 
       )
     },
   )
+})
+
+test('browser events persist and appear in the CLI report', async (t) => {
+  const { runtime } = await start(t)
+  const headers = {
+    'user-agent': 'Mozilla/5.0 AnalyticsTest',
+    'x-forwarded-for': '198.51.100.71',
+    referer: 'https://www.drhoodskin.com/book?private=123',
+  }
+  const view = {
+    type: 'page_view',
+    path: '/book',
+    visitorId: crypto.randomUUID(),
+    sessionId: crypto.randomUUID(),
+    viewport: 'mobile',
+    returning: true,
+    displayMode: 'pwa',
+    referrerHost: 'www.drhoodskin.com',
+  }
+  const action = { kind: 'book_schedule_click', target: 'calendar:morning' }
+  const end = { ...view, type: 'session_end', activeSeconds: 73, actions: Array(32).fill(action) }
+  const post = async (payload, extras = {}) =>
+    runtime.dispatch('/api/events', {
+      method: 'POST',
+      headers: { ...headers, ...extras },
+      body: JSON.stringify(payload),
+    })
+  assert.ok(Buffer.byteLength(JSON.stringify(end)) > 1024)
+  assert.equal((await post(view)).status, 204)
+  assert.equal((await post(end, { 'content-type': 'application/json' })).status, 204)
+  for (const invalid of [
+    { ...view, visitorId: 'invalid' },
+    { ...view, sessionId: null },
+    { ...view, path: '/private' },
+    { ...view, returning: 1 },
+    { ...view, viewport: 'tablet' },
+    { ...view, displayMode: 'invalid' },
+    { ...view, referrerHost: 'example.org/private' },
+    { ...view, type: 'session_end' },
+    { ...view, activeSeconds: 86401 },
+    { ...end, actions: Array(51).fill(action) },
+    { ...view, actions: [{ kind: 'invalid' }] },
+    { ...view, actions: [{ ...action, target: 'secret address' }] },
+  ])
+    assert.equal((await post(invalid)).status, 204)
+  assert.equal((await post(view, { 'user-agent': 'Googlebot' })).status, 204)
+  assert.equal((await post(view, { 'content-type': 'application/xml' })).status, 204)
+  const oversized = JSON.stringify({ ...view, extra: 'x'.repeat(4096) })
+  for (const body of [oversized, new Blob([oversized]).stream()]) {
+    const response = await runtime.dispatch('/api/events', {
+      method: 'POST',
+      headers,
+      body,
+      duplex: 'half',
+    })
+    assert.equal(response.status, 413)
+  }
+  const rows = await eventually(
+    () => activityRows(runtime),
+    (rows) => assert.equal(rows.length, 2),
+  )
+  assert.doesNotMatch(JSON.stringify(rows), /198\.51\.100|AnalyticsTest|private=|drhoodskin\.com/)
+  for (const row of rows) {
+    assert.equal(row.k, 'browser')
+    assert.equal(row.p, '/book')
+    assert.equal(row.r, undefined)
+    assert.equal(row.ret, true)
+    assert.equal(row.vp, 'mobile')
+    assert.equal(row.dm, 'pwa')
+    assert.equal(row.vid, view.visitorId)
+    assert.equal(row.sid, view.sessionId)
+  }
+  assert.equal(rows[0].bt, 'page_view')
+  assert.equal(rows[1].bt, 'session_end')
+  assert.equal(rows[1].sec, 73)
+  assert.deepEqual(rows[1].acts, end.actions)
+  const output = execFileSync(process.execPath, ['scripts/activity-report.ts', '--json'], {
+    env: { ...process.env, LOG_DIR: runtime.logDir },
+    encoding: 'utf8',
+  })
+  const { browser } = JSON.parse(output)
+  assert.deepEqual(browser.totals, {
+    pageViews: 1,
+    homePageViews: 0,
+    bookPageViews: 1,
+    uniqueVisitors: 1,
+    returningVisitors: 1,
+    returnRate: 1,
+    sessions: 1,
+    medianActiveSeconds: 73,
+    avgActiveSeconds: 73,
+    bookingActions: { schedule: 32, callback: 0, call: 0 },
+    bookingVisitors: 1,
+    bookingConversionRate: 1,
+  })
+  assert.deepEqual(browser.topReferrers, [])
+  assert.deepEqual(browser.topActionTargets, [{ ...action, count: 32 }])
 })

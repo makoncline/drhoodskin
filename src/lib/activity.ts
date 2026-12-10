@@ -2,7 +2,7 @@ export type AgentClass = 'human' | 'ai-agent' | 'search-bot' | 'other-bot'
 
 export type ActivityEntry = {
   t: string
-  k: 'request' | 'event' | 'mcp'
+  k: 'request' | 'event' | 'mcp' | 'browser'
   p: string
   a: AgentClass
   an?: string
@@ -13,6 +13,14 @@ export type ActivityEntry = {
   e?: string
   tool?: string
   via?: 'webmcp'
+  bt?: 'page_view' | 'session_end'
+  vid?: string
+  sid?: string
+  ret?: boolean
+  vp?: 'mobile' | 'desktop'
+  dm?: 'browser' | 'pwa'
+  sec?: number
+  acts?: Array<{ kind: string; target?: string }>
 }
 
 const aiAgents: [RegExp, string][] = [
@@ -65,4 +73,20 @@ const dayFormatter = new Intl.DateTimeFormat('en-CA', {
 
 export function activityDay(date: Date) {
   return dayFormatter.format(date)
+}
+
+export function normalizeReferrerHost(referrer: string | null | undefined, siteHost: string) {
+  if (!referrer || !URL.canParse(referrer)) return
+  const url = new URL(referrer)
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return
+  const normalize = (host: string) =>
+    host
+      .toLowerCase()
+      .replace(/^www\./, '')
+      .replace(/\.$/, '')
+  const host = normalize(url.hostname)
+  if (host === normalize(siteHost) || host.length > 253 || /^[0-9.]+$/.test(host)) return
+  if (host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    return host
+  }
 }
