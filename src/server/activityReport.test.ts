@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vite-plus/test'
-import { activityDay, classifyAgent } from '../lib/activity'
+import { activityDay, classifyAgent, normalizeReferrerHost } from '../lib/activity'
 import type { ActivityEntry } from '../lib/activity'
 import { formatActivityReport, readActivityRows, summarizeActivity } from './activityReport'
 
@@ -141,5 +141,86 @@ describe('activity reports from exported rows', () => {
     expect(entries[0]).not.toHaveProperty('id')
     expect(entries[0]).not.toHaveProperty('r')
     expect(summarizeActivity(entries).bookingRate).toBe(1)
+  })
+})
+
+describe('verified browser activity', () => {
+  it('aggregates session segments and recognizes earlier Denver days in unsorted logs', () => {
+    const browser = (vid: string, sid: string, details: Partial<ActivityEntry> = {}) =>
+      entry('daily-hash', { k: 'browser', vid, sid, bt: 'page_view', vp: 'mobile', ...details })
+    const next = '2026-11-22T07:00:00.000Z'
+    const action = { kind: 'book_schedule_click', target: 'calendar:first' }
+    const result = summarizeActivity([
+      browser('a', '3', { t: next, p: '/book', vp: 'desktop', dm: 'pwa' }),
+      browser('a', '1', { dm: 'browser', r: 'google.com' }),
+      browser('b', '2', { ret: true, t: '2026-11-22T02:30:00.000Z' }),
+      browser('a', '1', { bt: 'session_end', sec: 4, acts: [action, action] }),
+      browser('a', '1', { bt: 'session_end', sec: 6 }),
+      browser('b', '2', { bt: 'session_end', sec: 0 }),
+      browser('a', '3', { bt: 'session_end', sec: 50, t: next }),
+      browser('c', '4', { t: next }),
+      browser('bot', '5', { a: 'search-bot' }),
+    ])
+    expect(result.pageViews).toBe(0)
+    expect(result.browser).toEqual({
+      totals: {
+        pageViews: 4,
+        homePageViews: 3,
+        bookPageViews: 1,
+        uniqueVisitors: 3,
+        returningVisitors: 2,
+        returnRate: 2 / 3,
+        sessions: 4,
+        medianActiveSeconds: 10,
+        avgActiveSeconds: 20,
+        bookingActions: { schedule: 2, callback: 0, call: 0 },
+        bookingVisitors: 1,
+        bookingConversionRate: 1 / 3,
+      },
+      viewports: { mobile: 3, desktop: 1 },
+      displayModes: { browser: 1, pwa: 1, unknown: 2 },
+      topReferrers: [{ host: 'google.com', count: 1 }],
+      topActions: [{ kind: action.kind, count: 2 }],
+      topActionTargets: [{ ...action, count: 2 }],
+      byDay: [
+        {
+          date: '2026-11-21',
+          pageViews: 2,
+          uniqueVisitors: 2,
+          returningVisitors: 1,
+          medianActiveSeconds: 5,
+          bookingVisitors: 1,
+        },
+        {
+          date: '2026-11-22',
+          pageViews: 2,
+          uniqueVisitors: 2,
+          returningVisitors: 1,
+          medianActiveSeconds: 50,
+          bookingVisitors: 0,
+        },
+      ],
+    })
+    expect(formatActivityReport(result, 7)).toContain('Browser analytics (verified human sessions)')
+    expect(summarizeActivity([]).browser.totals.medianActiveSeconds).toBeNull()
+  })
+
+  it('normalizes external HTTP hosts and drops self-referrals and invalid hosts', () => {
+    for (const host of ['drhoodskin.com', 'WWW.DrHoodSkin.com']) {
+      for (const ref of [
+        'https://www.drhoodskin.com/book',
+        'http://DRHOODSKIN.COM./',
+        'file:///book',
+        'ftp://example.org/',
+        'not a URL',
+        'https://bad..com/',
+        'https://198.51.100.7/',
+      ]) {
+        expect(normalizeReferrerHost(ref, host)).toBeUndefined()
+      }
+      expect(normalizeReferrerHost('https://WWW.Example.org/path?private=query', host)).toBe(
+        'example.org',
+      )
+    }
   })
 })

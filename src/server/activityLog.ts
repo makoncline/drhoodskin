@@ -9,13 +9,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { activityDay, classifyAgent } from '../lib/activity.ts'
+import { activityDay, classifyAgent, normalizeReferrerHost } from '../lib/activity.ts'
 import type { ActivityEntry } from '../lib/activity.ts'
 
 export { activityDay, classifyAgent } from '../lib/activity.ts'
 export type { ActivityEntry } from '../lib/activity.ts'
 
-type ActivityDetails = Pick<ActivityEntry, 'k' | 'p' | 'md' | 'e' | 'tool' | 'via'>
+type ActivityDetails = Omit<ActivityEntry, 't' | 'a' | 'an' | 'v' | 'c'>
 let salt = { day: '', directory: '', value: '', persisted: false }
 const cleanupDays = new Map<string, string>()
 
@@ -71,14 +71,12 @@ export function requestContext(headers: Headers, siteHost: string) {
           .digest('hex')
           .slice(0, 12)
       : undefined
-  const referrer = headers.get('referer')
-  const referrerHost = referrer && URL.canParse(referrer) ? new URL(referrer).hostname : undefined
   return {
     t: now.toISOString(),
     ...agent,
     v: visitor,
     c: headers.get('cf-ipcountry') ?? undefined,
-    r: referrerHost !== siteHost ? referrerHost : undefined,
+    r: normalizeReferrerHost(headers.get('referer'), siteHost),
   }
 }
 

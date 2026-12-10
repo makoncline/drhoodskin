@@ -5,7 +5,8 @@ import {
   RequestBodyTooLargeError,
 } from './requestBody'
 import { logActivity } from './activityLog'
-import { classifyAgent } from '../lib/activity'
+import type { ActivityEntry } from '../lib/activity'
+import { classifyAgent, normalizeReferrerHost } from '../lib/activity'
 import {
   agentGuideMarkdown,
   llmsTxt,
@@ -120,11 +121,7 @@ function mcpError(id: JsonRpcRequest['id'], code: number, message: string, statu
   )
 }
 
-async function handleMcpRequest(
-  request: Request,
-  ctx: RequestTasks,
-  via: 'webmcp' | undefined,
-) {
+async function handleMcpRequest(request: Request, ctx: RequestTasks, via: 'webmcp' | undefined) {
   let body: unknown
 
   try {
@@ -243,6 +240,87 @@ const loggedPaths = new Set<string>(['/', '/book', ...Object.values(agentPaths)]
 const trackedEvents =
   /^(?:(?:hero|closing|header|sticky|visit)_(?:schedule|scheduler|book_page|callback|call)_click|directions_click|press_click|review_outbound_click|forms_click|insurance_source_click|faq_expand|book_(?:early_)?schedule_click|book_scheduler_click|book_call_click|book_callback_click|book_filter_change|book_visit_switch|book_switch_note_click|book_page_view)$/
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function browserPayload(body: string) {
+  try {
+    const value: unknown = JSON.parse(body)
+    if (isRecord(value) && 'type' in value) return value
+  } catch {
+    return
+  }
+}
+
+function browserEvent(value: Record<string, unknown>) {
+  const {
+    type,
+    path,
+    visitorId,
+    sessionId,
+    returning,
+    viewport,
+    displayMode,
+    activeSeconds,
+    actions,
+    referrerHost,
+  } = value
+  if (
+    (type !== 'page_view' && type !== 'session_end') ||
+    (path !== '/' && path !== '/book') ||
+    typeof visitorId !== 'string' ||
+    !uuid.test(visitorId) ||
+    typeof sessionId !== 'string' ||
+    !uuid.test(sessionId) ||
+    typeof returning !== 'boolean' ||
+    (viewport !== 'mobile' && viewport !== 'desktop') ||
+    (displayMode !== undefined && displayMode !== 'browser' && displayMode !== 'pwa') ||
+    (referrerHost != null &&
+      (typeof referrerHost !== 'string' || !/^[a-z0-9.-]{1,100}$/i.test(referrerHost))) ||
+    (activeSeconds === undefined && type === 'session_end') ||
+    (activeSeconds !== undefined &&
+      (typeof activeSeconds !== 'number' ||
+        !Number.isInteger(activeSeconds) ||
+        activeSeconds < 0 ||
+        activeSeconds > 86400))
+  )
+    return
+  const acts: ActivityEntry['acts'] = []
+  if (actions !== undefined) {
+    if (!Array.isArray(actions) || actions.length > 50) return
+    for (const action of actions) {
+      if (!isRecord(action)) return
+      const { kind, target } = action
+      if (
+        typeof kind !== 'string' ||
+        !trackedEvents.test(kind) ||
+        (target !== undefined &&
+          (typeof target !== 'string' || !/^[a-z0-9:_-]{1,48}$/i.test(target)))
+      )
+        return
+      acts.push({ kind, target })
+    }
+  }
+  return {
+    k: 'browser',
+    p: path,
+    bt: type,
+    vid: visitorId.toLowerCase(),
+    sid: sessionId.toLowerCase(),
+    ret: returning,
+    vp: viewport,
+    dm: displayMode,
+    sec: activeSeconds,
+    r: referrerHost
+      ? normalizeReferrerHost('https://' + referrerHost, 'drhoodskin.com')
+      : undefined,
+    acts: acts.length ? acts : undefined,
+  } as const
+}
+
 export async function handlePublicRequest(request: Request, ctx: RequestTasks) {
   const url = new URL(request.url, siteCanonical)
   const pathname = url.pathname
@@ -261,22 +339,30 @@ export async function handlePublicRequest(request: Request, ctx: RequestTasks) {
 
   if (pathname === '/api/events') {
     if (method !== 'POST') return textResponse('Use POST.', { status: 405 })
-    let name: string
+    let body: string
     try {
-      name = await readLimitedBody(request, eventBodyLimit)
+      body = await readLimitedBody(request, 4096)
     } catch (error) {
       if (error instanceof RequestBodyTooLargeError) {
         return textResponse('Request body too large.', { status: 413 })
       }
       throw error
     }
-    const eventName = /^\{"e":"([a-z_]{3,40})"\}$/.exec(name)?.[1]
-    if (
-      eventName &&
-      trackedEvents.test(eventName) &&
-      classifyAgent(request.headers.get('user-agent') ?? '').a === 'human'
-    ) {
-      ctx.waitUntil(logActivity(request, { k: 'event', p: '/', e: eventName }))
+    const mediaType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+    const payload =
+      !mediaType || mediaType === 'text/plain' || mediaType === 'application/json'
+        ? browserPayload(body)
+        : undefined
+    if (!payload && new TextEncoder().encode(body).byteLength > eventBodyLimit) {
+      return textResponse('Request body too large.', { status: 413 })
+    }
+    if (classifyAgent(request.headers.get('user-agent') ?? '').a === 'human') {
+      const eventName = /^\{"e":"([a-z_]{3,40})"\}$/.exec(body)?.[1]
+      const browser = payload && browserEvent(payload)
+      if (browser) ctx.waitUntil(logActivity(request, browser))
+      else if (eventName && trackedEvents.test(eventName)) {
+        ctx.waitUntil(logActivity(request, { k: 'event', p: '/', e: eventName }))
+      }
     }
     return new Response(null, { status: 204 })
   }

@@ -1,3 +1,5 @@
+import { getActiveTracker, sanitizeTarget } from './browserAnalytics'
+
 declare global {
   interface Window {
     dataLayer?: Array<Record<string, unknown>>
@@ -14,9 +16,21 @@ export function trackEvent(event: string, props: EventProps = {}) {
 
   const payload = { event, ...props }
 
-  const body = JSON.stringify({ e: event })
-  if (!navigator.sendBeacon('/api/events', body)) {
-    void fetch('/api/events', { method: 'POST', body, keepalive: true }).catch(() => undefined)
+  const tracker = getActiveTracker()
+  if (tracker) {
+    const target = [
+      props.label,
+      props.source,
+      props.type,
+      props.question,
+      ...Object.values(props),
+    ].find((value): value is string => typeof value === 'string' && value.trim() !== '')
+    tracker.record(event, sanitizeTarget(target))
+  } else {
+    const body = JSON.stringify({ e: event })
+    if (!navigator.sendBeacon?.('/api/events', body)) {
+      void fetch('/api/events', { method: 'POST', body, keepalive: true }).catch(() => undefined)
+    }
   }
 
   window.dataLayer?.push(payload)
